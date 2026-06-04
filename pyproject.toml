@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rk-chat"
+version = "0.1.0"
+description = "A local single-user terminal TUI client for pure LLM chat."
+requires-python = ">=3.12"
+dependencies = [
+    "textual>=0.58,<1.0",
+    "httpx>=0.27,<1.0",
+    "PyYAML>=6.0,<7.0",
+]
+
+[project.scripts]
+chat = "tui_llm_chat.main:main"

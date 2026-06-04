@@ -1,0 +1,20 @@
+providers:
+  openrouter:
+    type: openai_compatible
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    default_model: anthropic/claude-sonnet-4.5
+
+  deepseek:
+    type: openai_compatible
+    base_url: https://api.deepseek.com/v1
+    api_key_env: DEEPSEEK_API_KEY
+    default_model: deepseek-chat
+
+default_provider: openrouter
+
+chat:
+  max_history_messages: 20
+  system_prompt: ""
+  temperature: 0.7
+  max_tokens: 4096
