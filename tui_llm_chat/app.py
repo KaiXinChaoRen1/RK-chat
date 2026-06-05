@@ -12,11 +12,9 @@ from textual.fuzzy import Matcher
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
-    Footer,
     Input,
     ListItem,
     ListView,
-    Rule,
     SelectionList,
     Static,
 )
@@ -25,7 +23,7 @@ from textual.widgets.selection_list import Selection
 from .db import DB, NEW_CHAT_TITLE
 from .llm import LLMError, OpenAICompatibleClient
 from .models import AppConfig, Conversation, ProviderConfig
-from .widgets import ChatInput, ConversationList, MessageArea
+from .widgets import ChatInput, MessageArea
 
 
 @dataclass(frozen=True)
@@ -303,11 +301,234 @@ class ModelSelectScreen(ModalScreen[Optional[tuple[str, str]]]):
         self.dismiss(None)
 
 
-class ChatApp(App[None]):
-    # 终端窗口宽度小于这个值时，侧栏和对话区会同时被挤到不可用，
-    # 于是优先保对话区，自动收起侧栏（见 on_resize）。
-    NARROW_WIDTH = 60
+class ResumeConversationScreen(ModalScreen[Optional[int]]):
+    """用命令面板样式选择会话，替代常驻侧栏。
 
+    列表内容来自原侧栏：活动对话在前，归档对话在后。归档项只负责打开会话；
+    是否恢复仍由 /restore 显式触发，避免切换历史时偷偷改变会话状态。
+    """
+
+    BINDINGS = [("escape", "dismiss_none", "取消")]
+
+    def __init__(
+        self,
+        active: list[Conversation],
+        archived: list[Conversation],
+        selected_id: int | None,
+    ) -> None:
+        super().__init__()
+        self.active = active
+        self.archived = archived
+        self.selected_id = selected_id
+
+    def compose(self) -> ComposeResult:
+        with Container(id="resume-dialog"):
+            yield Input(
+                placeholder="输入关键词过滤对话…（↑↓ 选择，Enter 确认，Esc 取消）",
+                id="resume-search",
+            )
+            items, _selected_index = self._list_items("")
+            yield ListView(*items, id="resume-list")
+
+    def on_mount(self) -> None:
+        self.query_one("#resume-dialog").border_title = "/resume 切换对话"
+        self.call_after_refresh(self._focus_search)
+
+    def _rebuild(self, query: str) -> None:
+        list_view = self.query_one("#resume-list", ListView)
+        list_view.clear()
+        items, selected_index = self._list_items(query.strip())
+        for item in items:
+            list_view.append(item)
+        list_view.index = selected_index
+
+    def _focus_search(self) -> None:
+        list_view = self.query_one("#resume-list", ListView)
+        _items, selected_index = self._list_items(
+            self.query_one("#resume-search", Input).value.strip()
+        )
+        list_view.index = selected_index
+        self.query_one("#resume-search", Input).focus()
+
+    def _list_items(self, query: str) -> tuple[list[ListItem], int]:
+        rows = self._conversation_rows(query)
+        if not rows:
+            return ([self._note_item("没有匹配的对话")], 0)
+
+        items: list[ListItem] = []
+        last_section = None
+        first_conversation_index: int | None = None
+        selected_index: int | None = None
+        for conversation, section, renderable in rows:
+            if section != last_section:
+                items.append(
+                    self._section_item(
+                        "活动对话" if section == "active" else "归档对话"
+                    )
+                )
+                last_section = section
+            item = self._conversation_item(conversation, renderable)
+            items.append(item)
+            item_index = len(items) - 1
+            if first_conversation_index is None:
+                first_conversation_index = item_index
+            if conversation.id == self.selected_id:
+                selected_index = item_index
+        return (items, selected_index or first_conversation_index or 0)
+
+    def _conversation_rows(
+        self, query: str
+    ) -> list[tuple[Conversation, str, object]]:
+        grouped = [("active", self.active), ("archived", self.archived)]
+        if not query:
+            return [
+                (conversation, section, _resume_label(conversation))
+                for section, conversations in grouped
+                for conversation in conversations
+            ]
+
+        matcher = Matcher(query)
+        scored: list[tuple[float, int, Conversation, str, object]] = []
+        order = 0
+        for section, conversations in grouped:
+            for conversation in conversations:
+                text = _resume_label(conversation)
+                score = matcher.match(text)
+                if score > 0:
+                    scored.append(
+                        (score, order, conversation, section, matcher.highlight(text))
+                    )
+                order += 1
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [
+            (conversation, section, renderable)
+            for _score, _order, conversation, section, renderable in scored
+        ]
+
+    def _conversation_item(self, conversation: Conversation, renderable: object) -> ListItem:
+        item = ListItem(Static(renderable))
+        item.conversation_id = conversation.id  # type: ignore[attr-defined]
+        return item
+
+    def _section_item(self, title: str) -> ListItem:
+        return ListItem(Static(title), classes="resume-section")
+
+    def _note_item(self, text: str) -> ListItem:
+        return ListItem(Static(text), classes="resume-note")
+
+    def _move(self, delta: int) -> None:
+        list_view = self.query_one("#resume-list", ListView)
+        count = len(list_view.children)
+        if count == 0:
+            return
+        current = list_view.index or 0
+        list_view.index = max(0, min(count - 1, current + delta))
+
+    def _confirm(self, item: ListItem | None) -> None:
+        conversation_id = getattr(item, "conversation_id", None)
+        if conversation_id is None:
+            return
+        self.dismiss(int(conversation_id))
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "down":
+            event.prevent_default()
+            event.stop()
+            self._move(1)
+        elif event.key == "up":
+            event.prevent_default()
+            event.stop()
+            self._move(-1)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._rebuild(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._confirm(self.query_one("#resume-list", ListView).highlighted_child)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        self._confirm(event.item)
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+@dataclass(frozen=True)
+class CommandOption:
+    command: str
+    description: str
+
+
+COMMAND_OPTIONS: tuple[CommandOption, ...] = (
+    CommandOption("/new", "新建对话"),
+    CommandOption("/resume", "切换对话"),
+    CommandOption("/model", "切换模型"),
+    CommandOption("/provider", "添加 OpenAI-compatible 服务商"),
+    CommandOption("/archive", "归档当前对话"),
+    CommandOption("/restore", "恢复当前归档对话"),
+    CommandOption("/regen", "重新生成上一条助手回复"),
+)
+
+
+class CommandHelpScreen(ModalScreen[Optional[str]]):
+    """命令选择弹窗：展示所有命令，确认后把命令交回主 App 执行。"""
+
+    BINDINGS = [("escape", "dismiss_none", "取消")]
+
+    def compose(self) -> ComposeResult:
+        with Container(id="command-dialog"):
+            yield ListView(
+                *[self._command_item(option) for option in COMMAND_OPTIONS],
+                id="command-list",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#command-dialog").border_title = "/help 命令"
+        command_list = self.query_one("#command-list", ListView)
+        command_list.index = 0
+        command_list.focus()
+
+    def _command_item(self, option: CommandOption) -> ListItem:
+        item = ListItem(Static(f"{option.command}\n{option.description}"))
+        item.command = option.command  # type: ignore[attr-defined]
+        return item
+
+    def _move(self, delta: int) -> None:
+        command_list = self.query_one("#command-list", ListView)
+        count = len(command_list.children)
+        if count == 0:
+            return
+        current = command_list.index or 0
+        command_list.index = max(0, min(count - 1, current + delta))
+
+    def _confirm(self, item: ListItem | None) -> None:
+        command = getattr(item, "command", None)
+        if command is None:
+            return
+        self.dismiss(str(command))
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "down":
+            event.prevent_default()
+            event.stop()
+            self._move(1)
+        elif event.key == "up":
+            event.prevent_default()
+            event.stop()
+            self._move(-1)
+        elif event.key == "enter":
+            event.prevent_default()
+            event.stop()
+            self._confirm(self.query_one("#command-list", ListView).highlighted_child)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        self._confirm(event.item)
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+
+class ChatApp(App[None]):
     CSS = """
     Screen {
         layout: vertical;
@@ -317,68 +538,11 @@ class ChatApp(App[None]):
         height: 1fr;
     }
 
-    /* 侧栏宽度按比例走，但两头都封死：
-       宽屏不让它无脑膨胀（max-width），普通屏保证够放下标题（min-width）。*/
-    #sidebar {
-        width: 26%;
-        min-width: 22;
-        max-width: 34;
-        border: round $primary;
-        padding: 0 1;
-    }
-
-    /* 侧栏里所有按钮统一成「无边框、一行」的细条样式（含归档开合标题），
-       不再用默认那种带边框、占 3 行的厚按钮，看起来更整齐一致。*/
-    #sidebar Button {
-        width: 1fr;
-        height: 1;
-        border: none;
-        background: $surface;
-        color: $text;
-    }
-
-    /* 底部操作行：添加服务商 / 选择模型 / 归档对话 三个按钮并排一行，
-       各占 1fr 平分宽度。放在活动列表下方，不再挤占列表上方空间。*/
-    #sidebar-actions {
-        height: 1;
-    }
-
-    /* Button 默认有较大的 min-width，会顶掉 1fr 的等分、把按钮挤到溢出。
-       这一行里把 min-width 放开到 0，三个按钮才能真正按 1fr 平分侧栏宽度。*/
-    #sidebar-actions Button {
-        min-width: 0;
-    }
-
-    /* 分组之间的白色分割线，把「活动对话 / 操作」两块分开。*/
-    .sidebar-sep {
-        color: white;
-        height: 1;
-        margin: 0;
-    }
-
-    #conversation-list {
-        height: 1fr;
-    }
-
-    /* 归档列表平时收起（display: none），点开合标题才展开；
-       展开后也给个高度上限，免得把活动列表挤没。*/
-    #archive-list {
-        height: auto;
-        max-height: 10;
-        border: round $secondary;
-        display: none;
-    }
-
-    /* 右侧整体是一个蓝框，对话区和输入框都在它里面。*/
     #right {
         width: 1fr;
-        border: round $primary;
+        border: none;
     }
 
-    /* 对话区自己不再描边，靠外层 #right 的蓝框；只留内边距。
-       scrollbar-gutter: stable + 固定 1 格滚动条：让右侧滚动条占的位置恒定存在
-       （有没有溢出都预留），这样气泡右边缘位置稳定，下面输入框按同样的右边距
-       对齐即可，不会出现"输入框比对话框宽一条滚动条"的错位。*/
     #messages {
         height: 1fr;
         padding: 0 1;
@@ -386,8 +550,6 @@ class ChatApp(App[None]):
         scrollbar-size-vertical: 1;
     }
 
-    /* 每条消息一个气泡：自适应高度，气泡之间留一行间距，宽度铺满对话区。
-       不设 max-width——和下面输入框保持一致，侧栏开合时一起伸长/压缩。*/
     MessageBubble {
         height: auto;
         width: 1fr;
@@ -396,12 +558,13 @@ class ChatApp(App[None]):
         border: round $primary;
     }
 
-    /* 用户橙框、助手蓝框，靠颜色一眼区分谁说的。*/
     MessageBubble.-user {
+        color: $text;
         border: round orange;
     }
 
     MessageBubble.-assistant {
+        color: $text;
         border: round $primary;
     }
 
@@ -410,22 +573,17 @@ class ChatApp(App[None]):
         margin: 1 0 0 0;
     }
 
-    /* 输入行 = 输入框 + 右侧占位条；整行的左右外边距和上面对话区一致。*/
     #input-row {
         height: auto;
         margin: 0 1 1 1;
     }
 
-    /* 输入框是 #right 内部下方的独立小蓝框；高度由 ChatInput 按内容
-       在 1~3 行间自适应（这里只给初始值，超过 3 行后框内滚动）。*/
     #chat-input {
         width: 1fr;
         height: 3;
-        border: round $primary;
+        border: round $secondary 40%;
     }
 
-    /* 右侧占位条：宽度 = 对话区右侧「内边距 + 滚动条」占掉的格数，
-       用它把输入框右边缘顶到和气泡右边缘同一列（实测 3 格正好对齐）。*/
     #input-gutter {
         width: 3;
         height: 1;
@@ -436,13 +594,6 @@ class ChatApp(App[None]):
         padding: 0 1;
         background: $surface;
         color: $text-muted;
-    }
-
-    /* 两种情况都把侧栏收起：窄屏自动收（-narrow，见 on_resize），
-       或用户按 Ctrl+B 手动收起（-sidebar-collapsed）。任一成立即隐藏。*/
-    Screen.-narrow #sidebar,
-    Screen.-sidebar-collapsed #sidebar {
-        display: none;
     }
 
     /* 弹窗统一用「百分比 + 上限」：小终端按比例缩，大终端封顶不发散。*/
@@ -532,6 +683,60 @@ class ChatApp(App[None]):
         max-height: 20;
         border: round $secondary;
     }
+
+    ResumeConversationScreen {
+        align: center middle;
+    }
+
+    #resume-dialog {
+        width: 90%;
+        max-width: 88;
+        height: auto;
+        max-height: 90%;
+        border: round $secondary;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    #resume-search {
+        height: 3;
+        margin-bottom: 1;
+    }
+
+    #resume-list {
+        height: auto;
+        max-height: 24;
+        border: none;
+    }
+
+    .resume-section {
+        color: $text-muted;
+        background: $surface;
+    }
+
+    .resume-note {
+        color: $text-muted;
+    }
+
+    CommandHelpScreen {
+        align: center middle;
+    }
+
+    #command-dialog {
+        width: 90%;
+        max-width: 72;
+        height: auto;
+        max-height: 90%;
+        border: round $secondary;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    #command-list {
+        height: auto;
+        max-height: 18;
+        border: none;
+    }
     """
 
     BINDINGS = [
@@ -540,10 +745,7 @@ class ChatApp(App[None]):
         ("f2", "provider_setup", "添加服务商"),
         ("ctrl+t", "select_model", "选择模型"),
         ("ctrl+r", "regenerate", "重新生成"),
-        # f3 / ctrl+b 选的是 Input 没占用的键：Input 把 ctrl+e、ctrl+a 等都绑成了
-        # 编辑光标操作，输入框获得焦点时会先吞掉，所以归档/侧栏不能复用那些键。
         ("f3", "archive_current", "归档/恢复"),
-        ("ctrl+b", "toggle_sidebar", "侧栏"),
         ("ctrl+c", "cancel_generation", "停止"),
         ("escape", "cancel_generation", "停止"),
         ("ctrl+q", "quit", "退出"),
@@ -560,54 +762,24 @@ class ChatApp(App[None]):
         self.is_generating = False
         self.new_chat_provider = config.default_provider
         self.new_chat_model = config.default_provider_config.default_model
-        # 侧栏是否被用户手动收起；归档区是否展开。两者都默认关闭/收起。
-        self.sidebar_collapsed = False
-        self.archive_expanded = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="main"):
-            with Container(id="sidebar"):
-                # 活动对话列表占主体；操作按钮全部沉到列表下方，不再挤占上方空间。
-                yield ConversationList(id="conversation-list")
-                yield Rule(classes="sidebar-sep")
-                # 三个按钮平分一行，宽度有限，用短标签避免窄屏被截断成残字
-                # （完整功能名见底部 Footer 的快捷键提示）。
-                with Horizontal(id="sidebar-actions"):
-                    yield Button("服务商", id="add-provider")
-                    yield Button("选模型", id="select-model")
-                    yield Button("归档", id="archive-current")
-                yield Button("▸ 归档 (0)", id="archive-toggle")
-                yield ConversationList(id="archive-list")
             with Vertical(id="right"):
                 yield MessageArea(id="messages")
-                # 输入框右侧放一个等宽占位条(input-gutter)，让输入框右边缘
-                # 往左缩进，正好对齐上面气泡的右边缘——气泡那侧被「内边距 + 竖
-                # 滚动条」占掉了一截，输入框没有滚动条，不缩就会比对话区宽出一条。
                 with Horizontal(id="input-row"):
                     yield ChatInput(id="chat-input")
                     yield Static("", id="input-gutter")
         yield Static("", id="status")
-        yield Footer()
-
-    def on_resize(self, event: events.Resize) -> None:
-        # 终端窗口可被随意拖成任意尺寸；过窄时给 Screen 打上 -narrow 收起侧栏。
-        self.screen.set_class(event.size.width < self.NARROW_WIDTH, "-narrow")
 
     async def on_mount(self) -> None:
-        # 用边框标题代替单独占一行的标签，省出竖向空间也更整齐。
-        self.query_one("#sidebar").border_title = "对话列表"
-        # 标题挂在外层蓝框上（对话区自己已不再描边）。
-        self.query_one("#right").border_title = "对话"
-        self.query_one("#chat-input").border_title = "Enter 发送 · Alt+Enter 换行"
-        # 启动时按当前尺寸先判一次窄屏，避免要等到第一次 resize 才生效。
-        self.screen.set_class(self.size.width < self.NARROW_WIDTH, "-narrow")
+        self.query_one("#chat-input").border_title = "Enter 发送 · /help"
         self.load_saved_providers()
         provider = self.config.providers[self.new_chat_provider]
         self.current_conversation = self.db.ensure_default_conversation(
             self.new_chat_provider,
             self.new_chat_model or provider.default_model,
         )
-        await self.refresh_conversations()
         await self.reload_messages()
         self.update_status()
         self.query_one("#chat-input", ChatInput).focus()
@@ -617,24 +789,13 @@ class ChatApp(App[None]):
             self.generation_task.cancel()
             await asyncio.gather(self.generation_task, return_exceptions=True)
 
-    async def on_list_view_selected(self, event: ConversationList.Selected) -> None:
-        conversation_id = getattr(event.item, "conversation_id", None)
-        if conversation_id is None or self.is_generating:
-            return
-        conversation = self.db.get_conversation(int(conversation_id))
-        if conversation is None:
-            self.show_status_message("找不到该对话。")
-            return
-        self.current_conversation = conversation
-        await self.reload_messages()
-        self.update_status()
-        # 可能是从归档区点开的归档对话，刷新一下归档按钮的「归档/恢复」文字。
-        self._refresh_archive_labels()
-
     async def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
         text = event.text.strip()
         self.query_one("#chat-input", ChatInput).clear_input()
         if not text:
+            return
+        if text.startswith("/"):
+            await self.handle_command(text)
             return
         if self.is_generating:
             self.show_status_message("正在生成中，按 Esc 或 Ctrl+C 停止。")
@@ -658,19 +819,41 @@ class ChatApp(App[None]):
             self.current_conversation.model,
         )
         self.current_conversation = self.db.get_conversation(self.current_conversation.id)
-        await self.refresh_conversations()
         await self.reload_messages()
         self.start_generation()
 
-    async def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "add-provider":
-            await self.action_provider_setup()
-        elif event.button.id == "select-model":
+    async def handle_command(self, raw: str) -> None:
+        command, _, argument = raw.partition(" ")
+        name = command[1:].strip().lower()
+        if name == "new":
+            await self.action_new_conversation()
+        elif name == "resume":
+            await self.action_resume_conversation(argument.strip())
+        elif name == "model":
             await self.action_select_model()
-        elif event.button.id == "archive-current":
-            await self.action_archive_current()
-        elif event.button.id == "archive-toggle":
-            self.action_toggle_archive()
+        elif name == "provider":
+            await self.action_provider_setup()
+        elif name == "archive":
+            await self.action_set_archive_state(True)
+        elif name == "restore":
+            await self.action_set_archive_state(False)
+        elif name in {"regen", "regenerate"}:
+            await self.action_regenerate()
+        elif name == "help":
+            self.action_command_help()
+        elif not name:
+            self.show_status_message("输入 /help 查看可用命令。")
+        else:
+            self.show_status_message(f"未知命令：/{name}。输入 /help 查看可用命令。")
+
+    def action_command_help(self) -> None:
+        self.push_screen(CommandHelpScreen(), callback=self.handle_command_help_result)
+
+    def handle_command_help_result(self, command: str | None) -> None:
+        if command is None:
+            self.update_status()
+            return
+        self.run_worker(self.handle_command(command), exclusive=False)
 
     async def action_new_conversation(self) -> None:
         if self.is_generating:
@@ -682,7 +865,38 @@ class ChatApp(App[None]):
             self.new_chat_model,
         )
         self.current_conversation = self.db.get_conversation(conversation_id)
-        await self.refresh_conversations()
+        await self.reload_messages()
+        self.update_status()
+        self.query_one("#chat-input", ChatInput).focus()
+
+    async def action_resume_conversation(self, query: str = "") -> None:
+        if self.is_generating:
+            self.show_status_message("请先停止生成，再切换对话。")
+            return
+        selected_id = self.current_conversation.id if self.current_conversation else None
+        self.push_screen(
+            ResumeConversationScreen(
+                self.db.list_conversations(archived=False),
+                self.db.list_conversations(archived=True),
+                selected_id,
+            ),
+            callback=self.handle_resume_result,
+        )
+        if query:
+            self.show_status_message("/resume 暂不接收参数，请在弹窗里过滤。")
+
+    def handle_resume_result(self, conversation_id: int | None) -> None:
+        if conversation_id is None:
+            self.update_status()
+            return
+        self.run_worker(self.switch_conversation(conversation_id), exclusive=False)
+
+    async def switch_conversation(self, conversation_id: int) -> None:
+        conversation = self.db.get_conversation(conversation_id)
+        if conversation is None:
+            self.show_status_message("找不到该对话。")
+            return
+        self.current_conversation = conversation
         await self.reload_messages()
         self.update_status()
         self.query_one("#chat-input", ChatInput).focus()
@@ -737,7 +951,6 @@ class ChatApp(App[None]):
         # 之后新建对话也沿用刚选的模型，符合"选了就一直用这个"的直觉。
         self.new_chat_provider = provider_name
         self.new_chat_model = model
-        self.run_worker(self.refresh_conversations(), exclusive=False)
         self.update_status(f"已切换到 {provider_name} / {model}")
 
     async def action_regenerate(self) -> None:
@@ -763,18 +976,25 @@ class ChatApp(App[None]):
         self.exit()
 
     async def action_archive_current(self) -> None:
-        """归档 / 恢复当前对话。归档后它离开活动列表，自动切到下一条活动对话。"""
+        await self.action_set_archive_state(
+            not bool(self.current_conversation and self.current_conversation.archived)
+        )
+
+    async def action_set_archive_state(self, archived: bool) -> None:
+        """显式归档或恢复当前对话；命令入口不做隐式猜测。"""
         if self.is_generating:
             self.show_status_message("请先停止生成，再归档对话。")
             return
         if self.current_conversation is None:
             self.show_status_message("当前没有活动对话。")
             return
+        if self.current_conversation.archived == archived:
+            self.show_status_message("当前对话已归档。" if archived else "当前对话未归档。")
+            return
 
-        to_archive = not self.current_conversation.archived
-        self.db.set_conversation_archived(self.current_conversation.id, to_archive)
+        self.db.set_conversation_archived(self.current_conversation.id, archived)
 
-        if to_archive:
+        if archived:
             # 归档后当前对话从活动区消失，切到剩下的第一条；一条都没有就新建。
             actives = self.db.list_conversations(archived=False)
             if actives:
@@ -787,20 +1007,8 @@ class ChatApp(App[None]):
         else:
             self.current_conversation = self.db.get_conversation(self.current_conversation.id)
 
-        await self.refresh_conversations()
         await self.reload_messages()
-        self.update_status("已归档对话" if to_archive else "已恢复对话")
-
-    def action_toggle_sidebar(self) -> None:
-        """手动收起 / 展开左侧栏。与窄屏自动收起是两个独立开关，任一成立即隐藏。"""
-        self.sidebar_collapsed = not self.sidebar_collapsed
-        self.screen.set_class(self.sidebar_collapsed, "-sidebar-collapsed")
-
-    def action_toggle_archive(self) -> None:
-        """展开 / 收起归档区列表。"""
-        self.archive_expanded = not self.archive_expanded
-        self.query_one("#archive-list", ConversationList).display = self.archive_expanded
-        self._refresh_archive_labels()
+        self.update_status("已归档对话" if archived else "已恢复对话")
 
     def load_saved_providers(self) -> None:
         for provider in self.db.list_saved_providers():
@@ -827,37 +1035,18 @@ class ChatApp(App[None]):
             provider.default_model,
         )
         self.current_conversation = self.db.get_conversation(conversation_id)
-        await self.refresh_conversations()
         await self.reload_messages()
         self.update_status(f"服务商已保存：{provider.name}")
         self.query_one("#chat-input", ChatInput).focus()
 
-    async def refresh_conversations(self) -> None:
-        selected_id = self.current_conversation.id if self.current_conversation else None
-        active = self.db.list_conversations(archived=False)
-        archived = self.db.list_conversations(archived=True)
-        await self.query_one("#conversation-list", ConversationList).load_conversations(
-            active,
-            selected_id,
-        )
-        await self.query_one("#archive-list", ConversationList).load_conversations(
-            archived,
-            selected_id,
-        )
-        self._refresh_archive_labels()
-
-    def _refresh_archive_labels(self) -> None:
-        """同步归档相关两个控件的文字：开合标题的箭头与数量、归档按钮的归档/恢复。"""
-        archived_count = len(self.db.list_conversations(archived=True))
-        arrow = "▾" if self.archive_expanded else "▸"
-        self.query_one("#archive-toggle", Button).label = f"{arrow} 归档 ({archived_count})"
-        is_archived = bool(self.current_conversation and self.current_conversation.archived)
-        self.query_one("#archive-current", Button).label = "恢复" if is_archived else "归档"
-
     async def reload_messages(self) -> None:
         """从库里重新拉取当前对话的消息，整页重建气泡。
         切换会话、发完消息、归档/恢复时调用；流式过程中不走这里（只更新那一个实时气泡）。"""
-        messages = self.db.list_messages(self.current_conversation.id) if self.current_conversation else []
+        messages = (
+            self.db.list_messages(self.current_conversation.id)
+            if self.current_conversation
+            else []
+        )
         await self.query_one("#messages", MessageArea).show_messages(messages)
 
     def start_generation(self) -> None:
@@ -875,7 +1064,7 @@ class ChatApp(App[None]):
 
         conversation = self.current_conversation
         area = self.query_one("#messages", MessageArea)
-        # 用户发完后先挂出底部那个小蓝框，正文显示"接口请求中"。
+        # 用户发完后先挂出底部实时助手块，正文显示"接口请求中"。
         # 这里只报我们确实知道的事实（请求已发出、在等响应）；没有可靠的"思考中"
         # 信号就不假装有，免得误导——符合"问题尽早暴露、不偷偷兜底"。
         await area.start_live_assistant("⏳ 接口请求中…")
@@ -947,17 +1136,7 @@ class ChatApp(App[None]):
         self.draft_assistant = ""
         self.update_status(status)
 
-    def _refresh_chat_title(self) -> None:
-        """把当前对话的服务商 / 模型显示在右侧蓝框标题上（"对话"前面）。
-        切换对话、切换模型、新建/归档时都会经 update_status 走到这里同步。"""
-        if self.current_conversation is None:
-            title = "对话"
-        else:
-            title = f"{self.current_conversation.provider} / {self.current_conversation.model} · 对话"
-        self.query_one("#right").border_title = title
-
     def update_status(self, suffix: str | None = None) -> None:
-        self._refresh_chat_title()
         if self.current_conversation is None:
             text = "没有对话"
         else:
@@ -973,3 +1152,11 @@ class ChatApp(App[None]):
 
     def show_status_message(self, message: str) -> None:
         self.query_one("#status", Static).update(message)
+
+
+def _resume_label(conversation: Conversation) -> str:
+    archive_marker = " [archived]" if conversation.archived else ""
+    return (
+        f"{conversation.title}{archive_marker}\n"
+        f"{conversation.provider} / {conversation.model}"
+    )

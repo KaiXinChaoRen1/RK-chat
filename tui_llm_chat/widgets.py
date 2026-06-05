@@ -3,9 +3,9 @@ from __future__ import annotations
 from textual import events
 from textual.containers import VerticalScroll
 from textual.message import Message as TextualMessage
-from textual.widgets import ListItem, ListView, Static, TextArea
+from textual.widgets import Static, TextArea
 
-from .models import Conversation, Message
+from .models import Message
 
 
 class ChatInput(TextArea):
@@ -53,35 +53,18 @@ class ChatInput(TextArea):
         self.styles.height = visible + 2
 
 
-class ConversationList(ListView):
-    async def load_conversations(
-        self,
-        conversations: list[Conversation],
-        selected_id: int | None,
-    ) -> None:
-        self.clear()
-        selected_index = 0
-        for index, conversation in enumerate(conversations):
-            item = ListItem(Static(_conversation_label(conversation)))
-            item.conversation_id = conversation.id  # type: ignore[attr-defined]
-            self.append(item)
-            if conversation.id == selected_id:
-                selected_index = index
-        if conversations:
-            self.index = selected_index
-
-
 class MessageBubble(Static):
     """一条消息的气泡。
 
-    说话人放到边框标题上（"你" / "助手"），正文放框内：
-    用户用橙框、助手用蓝框，靠颜色区分谁说的，比每行前缀更直观。
-    生成期间的"实时助手气泡"也是这个类，只是正文会被不断 set_body 覆盖。
+    角色放在边框标题上；用户用橙色边框，助手用蓝色边框。方法名避免叫
+    _render，防止覆盖 Textual Static 的内部渲染钩子。
     """
 
     def __init__(self, role: str, content: str = "") -> None:
-        super().__init__(_bubble_body(content))
         self.role = role
+        self.content = content
+        self.status: str | None = None
+        super().__init__(self._message_text())
 
     def on_mount(self) -> None:
         if self.role == "user":
@@ -90,16 +73,25 @@ class MessageBubble(Static):
         else:
             self.add_class("-assistant")
             self.border_title = "助手"
+        self.border_subtitle = self.status
 
     def set_body(self, content: str) -> None:
-        self.update(_bubble_body(content))
+        self.content = content
+        self.update(self._message_text())
+
+    def set_status(self, status: str | None) -> None:
+        self.status = status
+        self.border_subtitle = status
+
+    def _message_text(self) -> str:
+        return _bubble_body(self.content)
 
 
 class MessageArea(VerticalScroll):
     """对话区：每条消息渲染成一个气泡。
 
-    一问一答的关键在底部那个"实时助手气泡"(_live)：
-    - 用户发完消息后先挂一个小气泡，正文为空、显示"接口请求中…"等状态；
+    一问一答的关键在底部那个实时助手气泡(_live)：
+    - 用户发完消息后先挂一个助手气泡，正文显示"接口请求中…"等状态；
     - 流式正文到达后只更新这一个气泡的正文，不重建整页，避免每个分片都重排闪烁；
     - 一轮结束时把它"定格"(finalize_live)留在原地，下次切换会话再从库里整体重建。
     """
@@ -109,13 +101,13 @@ class MessageArea(VerticalScroll):
         self._live: MessageBubble | None = None
 
     async def show_messages(self, messages: list[Message]) -> None:
-        # 整体重建历史气泡；这会顺带移除上一轮残留的实时气泡。
+        # 整体重建历史气泡；这会顺带移除上一轮残留的实时助手气泡。
         await self.remove_children()
         self._live = None
         if messages:
             await self.mount_all([MessageBubble(m.role, m.content) for m in messages])
         else:
-            await self.mount(Static("在下方输入框开始新的对话。", id="empty-hint"))
+            await self.mount(Static("输入消息开始对话，或输入 /help 查看命令。", id="empty-hint"))
         self.scroll_end(animate=False)
 
     async def start_live_assistant(self, status: str) -> None:
@@ -129,28 +121,24 @@ class MessageArea(VerticalScroll):
     def set_live_status(self, status: str) -> None:
         """更新等待状态（如"接口请求中…"），此时还没有正文。"""
         if self._live is not None:
+            self._live.set_status(None)
             self._live.set_body(status)
-            self._live.border_subtitle = None
             self.scroll_end(animate=False)
 
     def update_live_stream(self, text: str) -> None:
-        """流式正文到达时刷新实时气泡正文，并在标题角标上标"生成中…"。"""
+        """流式正文到达时刷新实时助手气泡正文，并标出"生成中…"。"""
         if self._live is not None:
             self._live.set_body(text)
-            self._live.border_subtitle = "生成中…"
+            self._live.set_status("生成中…")
             self.scroll_end(animate=False)
 
     def finalize_live(self, final_text: str, subtitle: str | None = None) -> None:
-        """一轮结束：把实时气泡定格成最终内容并松开引用，留在页面上。"""
+        """一轮结束：把实时助手气泡定格成最终内容并松开引用，留在页面上。"""
         if self._live is not None:
             self._live.set_body(final_text)
-            self._live.border_subtitle = subtitle
+            self._live.set_status(subtitle)
             self._live = None
 
 
 def _bubble_body(content: str) -> str:
     return content.rstrip() if content.strip() else "…"
-
-
-def _conversation_label(conversation: Conversation) -> str:
-    return f"{conversation.title}\n{conversation.provider} / {conversation.model}"

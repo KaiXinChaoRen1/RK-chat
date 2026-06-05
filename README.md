@@ -68,11 +68,22 @@ Keep `config.example.yaml` in the repository as the shared template.
 
 ## Usage
 
-The TUI has a conversation list on the left and a conversation area on the right. The right side is one bordered box whose title shows the current `provider / model`, and it wraps both the message log and, below it, a separate bordered input box. The input box starts one line tall, grows up to three lines as you type, and scrolls inside itself beyond that; its right edge lines up with the message bubbles (the message log reserves a fixed gutter for its scrollbar).
+The TUI is a minimal command-first chat surface. The main screen shows only the message log, a compact status line, and the bottom input box. The shortcut footer is hidden. The input box starts one line tall, grows up to three lines as you type, and scrolls inside itself beyond that.
 
-Each message is shown as its own bubble: your messages get an orange border, the assistant's get a blue border, and the speaker label sits on the bubble's top edge. After you send a message, a small blue assistant bubble appears showing the live state — `⏳ 接口请求中…` while waiting for the response, then the streamed reply with a `生成中…` marker, and a final marker such as `已断线` if the request fails. These states only reflect what actually happened; there is no fake "thinking" indicator.
+Each message is shown as its own bubble: your messages use an orange border, and the assistant's messages use a blue border. After you send a message, a live assistant bubble appears showing the real request state: `⏳ 接口请求中…` while waiting for the response, then the streamed reply, and a final marker such as `已断线` if the request fails. These states only reflect what actually happened; there is no fake "thinking" indicator.
 
-The left sidebar shows the active conversation list on top. A single row of buttons at the bottom holds the three actions — `服务商` (add provider), `选模型` (select model), and `归档`/`恢复` (archive or restore the current conversation) — with their full names available via the shortcuts in the footer. Below that is the archive toggle (`▸ 归档 (N)`); clicking it expands a collapsed archive section listing archived conversations. On very narrow terminals the sidebar hides automatically; you can also toggle it manually with `Ctrl+B`.
+Actions are triggered from the input with slash commands. Type `/help` to open the command picker; use `↑`/`↓` and `Enter` to execute the selected command. `/resume` opens a compact conversation picker with the same content the old sidebar had: active conversations first, archived conversations below them, with fuzzy filtering at the top.
+
+Slash commands:
+
+- `/new`: 新建对话
+- `/resume`: 切换对话
+- `/model`: 切换模型
+- `/provider`: 添加 OpenAI-compatible 服务商
+- `/archive`: 归档当前对话
+- `/restore`: 恢复当前归档对话
+- `/regen` or `/regenerate`: 重新生成上一条助手回复
+- `/help`: 打开命令选择器
 
 Shortcuts:
 
@@ -85,7 +96,6 @@ The interface text is in Chinese.
 - `Ctrl+T`: pick the model for the current conversation from any added provider (type to fuzzy-filter the list; `↑`/`↓` to move, `Enter` to confirm)
 - `Ctrl+R`: regenerate the last assistant reply
 - `F3`: archive the current conversation (or restore it when viewing an archived one)
-- `Ctrl+B`: collapse or expand the left sidebar
 - `Esc`: stop current generation
 - `Ctrl+C`: stop current generation, or quit when idle
 - `Ctrl+Q`: quit
@@ -94,7 +104,7 @@ Conversation history is stored in `./data/chat.db`. Error logs are written to `.
 
 ## Adding Providers In The TUI
 
-Click `Add Provider` in the left sidebar, or press `Ctrl+P` / `F2`, to add an OpenAI-compatible provider from inside the app.
+Type `/provider`, or press `Ctrl+P` / `F2`, to add an OpenAI-compatible provider from inside the app.
 
 Required fields:
 
