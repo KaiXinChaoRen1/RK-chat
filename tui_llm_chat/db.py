@@ -48,6 +48,9 @@ class DB:
                 key TEXT PRIMARY KEY,
                 value TEXT
             );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_conversation_id_id
+            ON messages(conversation_id, id);
             """
         )
         # 老库建表时没有 archived 列，这里补一次。新库的建表语句已含该列，

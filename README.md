@@ -68,11 +68,11 @@ Keep `config.example.yaml` in the repository as the shared template.
 
 ## Usage
 
-The TUI is a minimal command-first chat surface. The main screen shows only the message log, a compact status line, and the bottom input box. The shortcut footer is hidden. The input box starts one line tall, grows up to three lines as you type, and scrolls inside itself beyond that.
+The TUI is a minimal command-first chat surface. The main screen shows only a compact top bar, the message log, a transient bottom status line, and the input box. The shortcut footer is hidden. The input box starts one line tall, grows up to three lines as you type, and scrolls inside itself beyond that.
 
-Each message is shown as its own bubble: your messages use an orange border, and the assistant's messages use a blue border. After you send a message, a live assistant bubble appears showing the real request state: `⏳ 接口请求中…` while waiting for the response, then the streamed reply, and a final marker such as `已断线` if the request fails. These states only reflect what actually happened; there is no fake "thinking" indicator.
+Messages are rendered as compact text blocks with muted role labels and a subtle left rail, avoiding full bubble frames. Assistant messages are rendered as Markdown after completion so lists and code blocks stay readable. After you send a message, a live assistant block appears showing the real request state: `接口请求中...` while waiting for the response, then the streamed reply, and a final marker such as `已断线` if the request fails. These states only reflect what actually happened; there is no fake "thinking" indicator.
 
-Actions are triggered from the input with slash commands. Type `/help` to open the command picker; use `↑`/`↓` and `Enter` to execute the selected command. `/resume` opens a compact conversation picker with the same content the old sidebar had: active conversations first, archived conversations below them, with fuzzy filtering at the top.
+Actions are triggered from the input with slash commands. Type `/help` to open the searchable command picker; use `↑`/`↓` and `Enter` to execute the selected command. `/resume` opens a compact conversation picker with the same content the old sidebar had: active conversations first, archived conversations below them, with fuzzy filtering at the top.
 
 Slash commands:
 
@@ -148,7 +148,7 @@ RK-chat never automatically adds the current directory, git status, git diff, RE
 
 ## Current Limits
 
-- Markdown and code blocks are displayed as plain text.
+- Assistant messages are rendered as Markdown after generation finishes. Streaming text is shown as plain text until the response is finalized.
 - Text size is controlled by your terminal emulator, not the app. A terminal program cannot change the glyph size of individual widgets, so there is no in-app font zoom. Use your terminal's own zoom (`Cmd +/-` on macOS, `Ctrl +/-` elsewhere) to enlarge or shrink everything.
 - The `Ctrl+T` model picker lists models from providers added in the TUI (which have a fetched model list) plus the default model of each provider declared in `config.yaml`. A `config.yaml`-only provider shows just its default model until it is added and fetched through the TUI.
 - Deleting conversations with `Ctrl+D` is not implemented.
@@ -156,7 +156,6 @@ RK-chat never automatically adds the current directory, git status, git diff, RE
 
 ## Future Extensions
 
-- Better Markdown rendering
 - Conversation deletion
 - Optional token usage display when providers return usage data
 

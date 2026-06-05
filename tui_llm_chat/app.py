@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from time import monotonic
 from typing import Optional
 
 from textual import events
@@ -24,6 +25,27 @@ from .db import DB, NEW_CHAT_TITLE
 from .llm import LLMError, OpenAICompatibleClient
 from .models import AppConfig, Conversation, ProviderConfig
 from .widgets import ChatInput, MessageArea
+
+
+class PickerListView(ListView):
+    """ListView for keyboard-first pickers whose focus stays on a search Input.
+
+    The only thing we change about the stock ListView is the mouse wheel: it
+    should move the highlighted row (like ↑/↓), not scroll the viewport and
+    leave the selection off-screen. Highlighting and scroll-into-view are left
+    entirely to ListView.watch_index — re-implementing them by hand is what used
+    to fight the framework and drop the highlight at the bottom of a long list.
+    """
+
+    def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        event.prevent_default()
+        event.stop()
+        self.action_cursor_down()
+
+    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        event.prevent_default()
+        event.stop()
+        self.action_cursor_up()
 
 
 @dataclass(frozen=True)
@@ -206,32 +228,36 @@ class ModelSelectScreen(ModalScreen[Optional[tuple[str, str]]]):
                 placeholder="输入关键词过滤模型…（↑↓ 选择，Enter 确认，Esc 取消）",
                 id="model-search",
             )
-            yield ListView(id="model-list")
+            yield PickerListView(id="model-list")
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
         # 标题挂到对话框边框上，省掉一整行游离文字。
         self.query_one("#model-dialog").border_title = "选择模型"
-        self._rebuild("")
+        await self._rebuild("")
         self.query_one("#model-search", Input).focus()
 
-    def _rebuild(self, query: str) -> None:
+    async def _rebuild(self, query: str) -> None:
         """按当前搜索词重建列表。空状态分两种、各说清楚，方便定位。"""
         list_view = self.query_one("#model-list", ListView)
-        list_view.clear()
 
         if not self.options:
-            list_view.append(self._note_item("未添加服务商，按 Ctrl+P 添加并拉取模型"))
+            await _replace_list_items(
+                list_view,
+                [self._note_item("未添加服务商，按 Ctrl+P 添加并拉取模型")],
+                selected_index=0,
+            )
             return
 
         query = query.strip()
         if not query:
             # 无查询：原顺序全列，高亮当前正在用的模型。
             selected_index = 0
+            items: list[ListItem] = []
             for index, (provider, model) in enumerate(self.options):
-                list_view.append(self._option_item(provider, model, f"{provider} / {model}"))
+                items.append(self._option_item(provider, model, f"{provider} / {model}"))
                 if (provider, model) == self.current:
                     selected_index = index
-            list_view.index = selected_index
+            await _replace_list_items(list_view, items, selected_index)
             return
 
         matcher = Matcher(query)
@@ -244,13 +270,18 @@ class ModelSelectScreen(ModalScreen[Optional[tuple[str, str]]]):
         scored.sort(key=lambda item: item[0], reverse=True)
 
         if not scored:
-            list_view.append(self._note_item("无匹配项"))
+            await _replace_list_items(
+                list_view,
+                [self._note_item("无匹配项")],
+                selected_index=0,
+            )
             return
 
+        items = []
         for _score, provider, model in scored:
             renderable = matcher.highlight(f"{provider} / {model}")
-            list_view.append(self._option_item(provider, model, renderable))
-        list_view.index = 0
+            items.append(self._option_item(provider, model, renderable))
+        await _replace_list_items(list_view, items, selected_index=0)
 
     def _option_item(self, provider: str, model: str, renderable) -> ListItem:
         item = ListItem(Static(renderable))
@@ -264,11 +295,7 @@ class ModelSelectScreen(ModalScreen[Optional[tuple[str, str]]]):
 
     def _move(self, delta: int) -> None:
         list_view = self.query_one("#model-list", ListView)
-        count = len(list_view.children)
-        if count == 0:
-            return
-        current = list_view.index or 0
-        list_view.index = max(0, min(count - 1, current + delta))
+        _move_list_selection(list_view, delta)
 
     def _confirm(self, item: ListItem | None) -> None:
         provider = getattr(item, "provider_name", None)
@@ -287,8 +314,18 @@ class ModelSelectScreen(ModalScreen[Optional[tuple[str, str]]]):
             event.stop()
             self._move(-1)
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        self._rebuild(event.value)
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        event.prevent_default()
+        event.stop()
+        self._move(1)
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        event.prevent_default()
+        event.stop()
+        self._move(-1)
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        await self._rebuild(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self._confirm(self.query_one("#model-list", ListView).highlighted_child)
@@ -328,19 +365,16 @@ class ResumeConversationScreen(ModalScreen[Optional[int]]):
                 id="resume-search",
             )
             items, _selected_index = self._list_items("")
-            yield ListView(*items, id="resume-list")
+            yield PickerListView(*items, id="resume-list")
 
     def on_mount(self) -> None:
         self.query_one("#resume-dialog").border_title = "/resume 切换对话"
         self.call_after_refresh(self._focus_search)
 
-    def _rebuild(self, query: str) -> None:
+    async def _rebuild(self, query: str) -> None:
         list_view = self.query_one("#resume-list", ListView)
-        list_view.clear()
         items, selected_index = self._list_items(query.strip())
-        for item in items:
-            list_view.append(item)
-        list_view.index = selected_index
+        await _replace_list_items(list_view, items, selected_index)
 
     def _focus_search(self) -> None:
         list_view = self.query_one("#resume-list", ListView)
@@ -411,18 +445,14 @@ class ResumeConversationScreen(ModalScreen[Optional[int]]):
         return item
 
     def _section_item(self, title: str) -> ListItem:
-        return ListItem(Static(title), classes="resume-section")
+        return ListItem(Static(title), classes="resume-section", disabled=True)
 
     def _note_item(self, text: str) -> ListItem:
         return ListItem(Static(text), classes="resume-note")
 
     def _move(self, delta: int) -> None:
         list_view = self.query_one("#resume-list", ListView)
-        count = len(list_view.children)
-        if count == 0:
-            return
-        current = list_view.index or 0
-        list_view.index = max(0, min(count - 1, current + delta))
+        _move_list_selection(list_view, delta)
 
     def _confirm(self, item: ListItem | None) -> None:
         conversation_id = getattr(item, "conversation_id", None)
@@ -440,8 +470,18 @@ class ResumeConversationScreen(ModalScreen[Optional[int]]):
             event.stop()
             self._move(-1)
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        self._rebuild(event.value)
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        event.prevent_default()
+        event.stop()
+        self._move(1)
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        event.prevent_default()
+        event.stop()
+        self._move(-1)
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        await self._rebuild(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self._confirm(self.query_one("#resume-list", ListView).highlighted_child)
@@ -470,36 +510,111 @@ COMMAND_OPTIONS: tuple[CommandOption, ...] = (
 )
 
 
+async def _replace_list_items(
+    list_view: ListView, items: list[ListItem], selected_index: int
+) -> None:
+    """Rebuild a single-select picker list and highlight `selected_index`.
+
+    Assigning `list_view.index` is all that's needed: ListView.watch_index
+    toggles the `-highlight` class on the right row and scrolls it into view
+    (deferring the scroll via call_after_refresh when the freshly mounted rows
+    aren't laid out yet). We deliberately do NOT touch highlight state by hand —
+    that hand-rolled syncing is what previously raced the framework and left the
+    bottom row of a scrolled list with no visible highlight.
+
+    `selected_index` always points at an enabled row (callers pass the current
+    option or the first real entry, never a disabled section header).
+    """
+    await list_view.clear()  # also resets index to None
+    if not items:
+        return
+    await list_view.extend(items)
+    list_view.index = selected_index
+
+
+def _move_list_selection(list_view: ListView, delta: int) -> None:
+    """Move the highlight by one row using the stock cursor actions.
+
+    They skip disabled rows, stop cleanly at both ends (no wrap), and the
+    resulting index change drives highlight + scroll-into-view through
+    watch_index. Focus can stay on the search Input; these don't need it.
+    """
+    if delta > 0:
+        list_view.action_cursor_down()
+    else:
+        list_view.action_cursor_up()
+
+
 class CommandHelpScreen(ModalScreen[Optional[str]]):
-    """命令选择弹窗：展示所有命令，确认后把命令交回主 App 执行。"""
+    """命令选择弹窗：过滤/选择命令，确认后把命令交回主 App 执行。"""
 
     BINDINGS = [("escape", "dismiss_none", "取消")]
 
     def compose(self) -> ComposeResult:
         with Container(id="command-dialog"):
-            yield ListView(
-                *[self._command_item(option) for option in COMMAND_OPTIONS],
-                id="command-list",
+            yield Input(
+                placeholder="过滤命令",
+                id="command-search",
             )
+            yield PickerListView(id="command-list")
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
         self.query_one("#command-dialog").border_title = "/help 命令"
-        command_list = self.query_one("#command-list", ListView)
-        command_list.index = 0
-        command_list.focus()
+        await self._rebuild("")
+        self.query_one("#command-search", Input).focus()
 
-    def _command_item(self, option: CommandOption) -> ListItem:
-        item = ListItem(Static(f"{option.command}\n{option.description}"))
+    async def _rebuild(self, query: str) -> None:
+        command_list = self.query_one("#command-list", ListView)
+
+        query = query.strip()
+        if not query:
+            await _replace_list_items(
+                command_list,
+                [
+                    self._command_item(option, self._command_label(option))
+                    for option in COMMAND_OPTIONS
+                ],
+                selected_index=0,
+            )
+            return
+
+        matcher = Matcher(query)
+        scored: list[tuple[float, int, CommandOption, object]] = []
+        for index, option in enumerate(COMMAND_OPTIONS):
+            label = self._command_label(option)
+            score = matcher.match(label)
+            if score > 0:
+                scored.append((score, index, option, matcher.highlight(label)))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+
+        if not scored:
+            await _replace_list_items(
+                command_list,
+                [ListItem(Static("无匹配命令"), classes="command-note")],
+                selected_index=0,
+            )
+            return
+
+        await _replace_list_items(
+            command_list,
+            [
+                self._command_item(option, renderable)
+                for _score, _index, option, renderable in scored
+            ],
+            selected_index=0,
+        )
+
+    def _command_label(self, option: CommandOption) -> str:
+        return f"{option.command:<10} {option.description}"
+
+    def _command_item(self, option: CommandOption, renderable: object) -> ListItem:
+        item = ListItem(Static(renderable))
         item.command = option.command  # type: ignore[attr-defined]
         return item
 
     def _move(self, delta: int) -> None:
         command_list = self.query_one("#command-list", ListView)
-        count = len(command_list.children)
-        if count == 0:
-            return
-        current = command_list.index or 0
-        command_list.index = max(0, min(count - 1, current + delta))
+        _move_list_selection(command_list, delta)
 
     def _confirm(self, item: ListItem | None) -> None:
         command = getattr(item, "command", None)
@@ -516,10 +631,22 @@ class CommandHelpScreen(ModalScreen[Optional[str]]):
             event.prevent_default()
             event.stop()
             self._move(-1)
-        elif event.key == "enter":
-            event.prevent_default()
-            event.stop()
-            self._confirm(self.query_one("#command-list", ListView).highlighted_child)
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        event.prevent_default()
+        event.stop()
+        self._move(1)
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        event.prevent_default()
+        event.stop()
+        self._move(-1)
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        await self._rebuild(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._confirm(self.query_one("#command-list", ListView).highlighted_child)
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         self._confirm(event.item)
@@ -529,6 +656,8 @@ class CommandHelpScreen(ModalScreen[Optional[str]]):
 
 
 class ChatApp(App[None]):
+    STREAM_RENDER_INTERVAL_SECONDS = 0.04
+
     CSS = """
     Screen {
         layout: vertical;
@@ -538,6 +667,13 @@ class ChatApp(App[None]):
         height: 1fr;
     }
 
+    #topbar {
+        height: 1;
+        padding: 0 1;
+        background: $background;
+        color: $text-muted;
+    }
+
     #right {
         width: 1fr;
         border: none;
@@ -545,7 +681,7 @@ class ChatApp(App[None]):
 
     #messages {
         height: 1fr;
-        padding: 0 1;
+        padding: 0 2;
         scrollbar-gutter: stable;
         scrollbar-size-vertical: 1;
     }
@@ -554,18 +690,101 @@ class ChatApp(App[None]):
         height: auto;
         width: 1fr;
         margin: 1 0 0 0;
-        padding: 0 1;
-        border: round $primary;
+        padding: 0;
+        border: none;
     }
 
     MessageBubble.-user {
         color: $text;
-        border: round orange;
+        padding: 0 0 0 1;
+        border-left: outer $warning 70%;
     }
 
     MessageBubble.-assistant {
         color: $text;
-        border: round $primary;
+        padding: 0 0 0 1;
+        border-left: outer $primary 70%;
+    }
+
+    MessageBubble.-assistant.-status-active {
+        border-left: outer $primary;
+    }
+
+    MessageBubble.-assistant.-status-warning {
+        border-left: outer $warning;
+    }
+
+    MessageBubble.-assistant.-status-error {
+        border-left: outer $error;
+    }
+
+    MessageBubble.-assistant.-status-muted {
+        border-left: outer $secondary;
+    }
+
+    .message-label {
+        height: 1;
+        width: 1fr;
+        padding: 0;
+        margin: 0;
+        color: $text-muted;
+        border: none;
+    }
+
+    .message-body {
+        width: 1fr;
+        height: auto;
+        padding: 0;
+        margin: 0;
+        border: none;
+    }
+
+    MessageBubble Markdown.message-body {
+        background: $background;
+        color: $text;
+        padding: 0;
+    }
+
+    MessageBubble MarkdownHeader {
+        color: $text;
+        background: $background;
+        margin: 1 0 0 0;
+    }
+
+    MessageBubble MarkdownH1,
+    MessageBubble MarkdownH2,
+    MessageBubble MarkdownH3,
+    MessageBubble MarkdownH4,
+    MessageBubble MarkdownH5,
+    MessageBubble MarkdownH6 {
+        color: $text;
+        background: $background;
+        text-style: bold;
+    }
+
+    MessageBubble MarkdownBlockQuote {
+        background: $background;
+        border-left: outer $secondary 45%;
+        margin: 1 0;
+        padding: 0 1;
+    }
+
+    MessageBubble MarkdownBlockQuote > BlockQuote {
+        margin-left: 1;
+        margin-top: 0;
+    }
+
+    MessageBubble MarkdownBullet {
+        color: $text-muted;
+    }
+
+    MessageBubble MarkdownHorizontalRule {
+        border-bottom: solid $secondary 45%;
+    }
+
+    MessageBubble MarkdownFence {
+        margin: 1 0;
+        background: $surface;
     }
 
     #empty-hint {
@@ -575,7 +794,7 @@ class ChatApp(App[None]):
 
     #input-row {
         height: auto;
-        margin: 0 1 1 1;
+        margin: 0 2 1 2;
     }
 
     #chat-input {
@@ -584,15 +803,10 @@ class ChatApp(App[None]):
         border: round $secondary 40%;
     }
 
-    #input-gutter {
-        width: 3;
-        height: 1;
-    }
-
     #status {
         height: 1;
         padding: 0 1;
-        background: $surface;
+        background: $background;
         color: $text-muted;
     }
 
@@ -607,7 +821,7 @@ class ChatApp(App[None]):
         max-width: 80;
         height: auto;
         max-height: 90%;
-        border: round $primary;
+        border: round $secondary;
         background: $surface;
         padding: 1 2;
     }
@@ -668,7 +882,7 @@ class ChatApp(App[None]):
         max-width: 80;
         height: auto;
         max-height: 90%;
-        border: round $primary;
+        border: round $secondary;
         background: $surface;
         padding: 1 2;
     }
@@ -681,7 +895,20 @@ class ChatApp(App[None]):
     #model-list {
         height: auto;
         max-height: 20;
-        border: round $secondary;
+        border: none;
+        scrollbar-gutter: stable;
+        scrollbar-size-vertical: 1;
+    }
+
+    /* 选中项必须明显：用实色背景而不是 30% 透明，否则在深色主题里几乎看不出
+       选中状态，会被误以为"没有默认选中、方向键没反应"。焦点常驻在搜索框上、
+       列表本身不获得焦点，所以这里不依赖 :focus，任何时候都画成高对比。 */
+    #model-list > ListItem.-highlight,
+    #resume-list > ListItem.-highlight,
+    #command-list > ListItem.-highlight {
+        color: $text;
+        background: $primary;
+        text-style: bold;
     }
 
     ResumeConversationScreen {
@@ -732,10 +959,20 @@ class ChatApp(App[None]):
         padding: 1 2;
     }
 
+    #command-search {
+        height: 3;
+        margin-bottom: 1;
+        border: round $secondary 40%;
+    }
+
     #command-list {
         height: auto;
         max-height: 18;
         border: none;
+    }
+
+    .command-note {
+        color: $text-muted;
     }
     """
 
@@ -759,21 +996,22 @@ class ChatApp(App[None]):
         self.current_conversation: Conversation | None = None
         self.generation_task: asyncio.Task[None] | None = None
         self.draft_assistant = ""
+        self.last_stream_rendered_at = 0.0
         self.is_generating = False
         self.new_chat_provider = config.default_provider
         self.new_chat_model = config.default_provider_config.default_model
 
     def compose(self) -> ComposeResult:
+        yield Static("", id="topbar")
         with Horizontal(id="main"):
             with Vertical(id="right"):
                 yield MessageArea(id="messages")
                 with Horizontal(id="input-row"):
                     yield ChatInput(id="chat-input")
-                    yield Static("", id="input-gutter")
         yield Static("", id="status")
 
     async def on_mount(self) -> None:
-        self.query_one("#chat-input").border_title = "Enter 发送 · /help"
+        self.query_one("#chat-input").border_title = "输入消息，/help 查看命令"
         self.load_saved_providers()
         provider = self.config.providers[self.new_chat_provider]
         self.current_conversation = self.db.ensure_default_conversation(
@@ -819,7 +1057,7 @@ class ChatApp(App[None]):
             self.current_conversation.model,
         )
         self.current_conversation = self.db.get_conversation(self.current_conversation.id)
-        await self.reload_messages()
+        await self.query_one("#messages", MessageArea).append_message("user", text)
         self.start_generation()
 
     async def handle_command(self, raw: str) -> None:
@@ -1040,8 +1278,8 @@ class ChatApp(App[None]):
         self.query_one("#chat-input", ChatInput).focus()
 
     async def reload_messages(self) -> None:
-        """从库里重新拉取当前对话的消息，整页重建气泡。
-        切换会话、发完消息、归档/恢复时调用；流式过程中不走这里（只更新那一个实时气泡）。"""
+        """从库里重新拉取当前对话的消息，整页重建消息块。
+        切换会话、重生成、归档/恢复时调用；普通发消息只追加新消息块。"""
         messages = (
             self.db.list_messages(self.current_conversation.id)
             if self.current_conversation
@@ -1054,6 +1292,7 @@ class ChatApp(App[None]):
             self.show_status_message("当前没有活动对话。")
             return
         self.draft_assistant = ""
+        self.last_stream_rendered_at = 0.0
         self.is_generating = True
         self.update_status()
         self.generation_task = asyncio.create_task(self.generate_assistant_reply())
@@ -1067,11 +1306,11 @@ class ChatApp(App[None]):
         # 用户发完后先挂出底部实时助手块，正文显示"接口请求中"。
         # 这里只报我们确实知道的事实（请求已发出、在等响应）；没有可靠的"思考中"
         # 信号就不假装有，免得误导——符合"问题尽早暴露、不偷偷兜底"。
-        await area.start_live_assistant("⏳ 接口请求中…")
+        await area.start_live_assistant("接口请求中...")
 
         provider = self.config.providers.get(conversation.provider)
         if provider is None:
-            area.finalize_live(f"未知的服务商：{conversation.provider}", "出错")
+            await area.finalize_live(f"未知的服务商：{conversation.provider}", "出错")
             self.finish_generation()
             return
 
@@ -1083,13 +1322,19 @@ class ChatApp(App[None]):
             request_messages = self.llm.build_messages(history)
             async for chunk in self.llm.stream_chat(provider, conversation.model, request_messages):
                 self.draft_assistant += chunk
-                area.update_live_stream(self.draft_assistant)
+                now = monotonic()
+                if (
+                    now - self.last_stream_rendered_at
+                    >= self.STREAM_RENDER_INTERVAL_SECONDS
+                ):
+                    await area.update_live_stream(self.draft_assistant)
+                    self.last_stream_rendered_at = now
         except asyncio.CancelledError:
             if self.draft_assistant:
                 self.save_assistant_message(conversation)
-                area.finalize_live(self.draft_assistant, "已停止")
+                await area.finalize_live(self.draft_assistant, "已停止")
             else:
-                area.finalize_live("（已停止，未产生内容）", "已停止")
+                await area.finalize_live("（已停止，未产生内容）", "已停止")
             self.finish_generation("已停止生成。")
             return
         except LLMError as exc:
@@ -1097,30 +1342,32 @@ class ChatApp(App[None]):
             if self.draft_assistant:
                 # 已收到部分正文：这段照常存库（保留真实产出），断线信息另起一行提示、不入库。
                 self.save_assistant_message(conversation)
-                area.finalize_live(f"{self.draft_assistant}\n\n⚠ 已断线：{exc}", "已断线")
+                await area.finalize_live(
+                    f"{self.draft_assistant}\n\n已断线：{exc}", "已断线"
+                )
             else:
                 self.draft_assistant = f"出错：{exc}"
                 self.save_assistant_message(conversation)
-                area.finalize_live(self.draft_assistant, "已断线")
+                await area.finalize_live(self.draft_assistant, "已断线")
             self.finish_generation("出错")
             return
         except Exception:
             logging.exception("Unexpected generation error.")
             self.draft_assistant = "出错：发生意外错误，详情见 data/app.log。"
             self.save_assistant_message(conversation)
-            area.finalize_live(self.draft_assistant, "出错")
+            await area.finalize_live(self.draft_assistant, "出错")
             self.finish_generation("出错")
             return
 
         if self.draft_assistant:
             self.save_assistant_message(conversation)
-            area.finalize_live(self.draft_assistant, None)
+            await area.finalize_live(self.draft_assistant, None)
         else:
-            area.finalize_live("（模型没有返回内容）", "空回复")
+            await area.finalize_live("（模型没有返回内容）", "空回复")
         self.finish_generation()
 
     def save_assistant_message(self, conversation: Conversation) -> None:
-        # 只负责落库与同步当前对话对象；页面上那条气泡由 finalize_live 就地定格，
+        # 只负责落库与同步当前对话对象；页面上那条消息块由 finalize_live 就地定格，
         # 不在这里整页重建——省得每轮结束都闪一下。
         self.db.add_message(
             conversation.id,
@@ -1138,17 +1385,19 @@ class ChatApp(App[None]):
 
     def update_status(self, suffix: str | None = None) -> None:
         if self.current_conversation is None:
-            text = "没有对话"
+            topbar = "RK-chat | 没有对话"
+            status = suffix or ""
         else:
             state = "生成中..." if self.is_generating else "就绪"
             if suffix:
                 state = suffix
-            # 快捷键已经常驻在底部 Footer，这里不再重复，免得窄屏被一长串文字撑爆。
-            text = (
-                f"{state} | {self.current_conversation.provider} / "
-                f"{self.current_conversation.model} | {self.current_conversation.title}"
+            topbar = (
+                f"{self.current_conversation.title} | "
+                f"{self.current_conversation.provider} / {self.current_conversation.model}"
             )
-        self.query_one("#status", Static).update(text)
+            status = state if self.is_generating or suffix else ""
+        self.query_one("#topbar", Static).update(topbar)
+        self.query_one("#status", Static).update(status)
 
     def show_status_message(self, message: str) -> None:
         self.query_one("#status", Static).update(message)
