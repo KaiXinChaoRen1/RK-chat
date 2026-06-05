@@ -6,16 +6,16 @@ It is not an Agent, does not edit code, does not read project files, does not ex
 
 ## Install
 
-RK-chat requires Python 3.12 or newer.
+RK-chat requires Python 3.9 or newer. The canonical Python version requirement is declared in `pyproject.toml`.
 
 Linux/macOS:
 
 ```bash
 cd RK-chat
-python3.12 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e .
+python -m pip install --upgrade pip
+python -m pip install -e .
 cp config.example.yaml config.yaml
 export OPENROUTER_API_KEY="your key"
 chat
@@ -25,10 +25,10 @@ Windows PowerShell:
 
 ```powershell
 cd RK-chat
-py -3.12 -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-pip install -e .
+python -m pip install --upgrade pip
+python -m pip install -e .
 Copy-Item config.example.yaml config.yaml
 $env:OPENROUTER_API_KEY="your key"
 chat
@@ -127,8 +127,8 @@ tui_llm_chat/       Application source code
 config.example.yaml Shared configuration template
 data/.gitkeep       Keeps the runtime data directory in Git
 pyproject.toml      Python package metadata
-requirements.txt    Runtime dependencies
-setup.py            Legacy editable-install metadata
+requirements.txt    Runtime dependency list for simple pip installs
+setup.py            Compatibility shim; metadata lives in pyproject.toml
 ```
 
 The runtime database and log files are created under `./data/` when the app starts.
